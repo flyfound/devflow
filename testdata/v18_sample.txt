@@ -1,0 +1,387 @@
+=== FILE: go.mod ===
+```go
+module cartweb
+
+go 1.24
+
+require (
+	github.com/gogf/gf/contrib/drivers/mysql/v2 v2.10.7
+	github.com/gogf/gf/v2 v2.10.7
+	github.com/go-sql-driver/mysql v1.9.0
+)
+```
+
+=== FILE: main.go ===
+```go
+package main
+
+import (
+	_ "github.com/gogf/gf/contrib/drivers/mysql/v2"
+	"github.com/gogf/gf/v2/frame/g"
+	"github.com/gogf/gf/v2/net/ghttp"
+
+	"cartweb/internal/controller"
+	"cartweb/internal/logic"
+)
+
+func main() {
+	if err := logic.InitStorage(); err != nil {
+		panic(err)
+	}
+	s := g.Server()
+	s.AddStaticPath("/web", "web/dist")
+	s.Group("/", func(group *ghttp.RouterGroup) {
+		group.Bind(controller.NewCart())
+	})
+	s.SetPort(8000)
+	s.Run()
+}
+```
+
+=== FILE: internal/api/cart.go ===
+```go
+package api
+
+import "github.com/gogf/gf/v2/frame/g"
+
+type CartListReq struct {
+	g.Meta `path:"/cart" method:"get" tags:"购物车"`
+}
+type CartListRes struct {
+	Total int `json:"total"`
+}
+
+type CartAddReq struct {
+	g.Meta   `path:"/cart/items" method:"post" tags:"购物车"`
+	SkuId    string `json:"sku_id" v:"required|length:1,64"`
+	Quantity int    `json:"quantity" v:"required|min:1|max:999"`
+}
+type CartAddRes struct {
+	Quantity int `json:"quantity"`
+}
+```
+
+=== FILE: internal/model/cart_item.go ===
+```go
+package model
+
+// CartItem 购物车行实体（对应表 cart_item，操典存储设计节）
+type CartItem struct {
+	Id       int
+	AnonId   string
+	SkuId    string
+	Quantity int
+	Selected bool
+}
+```
+
+=== FILE: internal/dao/cart_item.go ===
+```go
+package dao
+
+import (
+	"context"
+
+	"github.com/gogf/gf/v2/frame/g"
+)
+
+const tableCart = "cart_item"
+
+// InsertOrMerge 唯一键冲突时数量累加（操典合并语义），返回合并后数量
+func InsertOrMerge(ctx context.Context, anonID, skuID string, qty int) (int, error) {
+	_, err := g.DB().Exec(ctx,
+		"INSERT INTO cart_item(anon_id, sku_id, quantity) VALUES(?,?,?) "+
+			"ON DUPLICATE KEY UPDATE quantity = quantity + VALUES(quantity)",
+		anonID, skuID, qty)
+	if err != nil {
+		return 0, err
+	}
+	vals, err := g.DB().Model(tableCart).Ctx(ctx).
+		Where("anon_id", anonID).Where("sku_id", skuID).
+		Array("quantity")
+	if err != nil || len(vals) == 0 {
+		return 0, err
+	}
+	return vals[0].Int(), nil
+}
+
+// SumByAnon 汇总某匿名身份全部行数量（SQL 只查存储，计算上移）
+func SumByAnon(ctx context.Context, anonID string) (int, error) {
+	vals, err := g.DB().Model(tableCart).Ctx(ctx).
+		Where("anon_id", anonID).Array("quantity")
+	if err != nil {
+		return 0, err
+	}
+	total := 0
+	for _, v := range vals {
+		total += v.Int()
+	}
+	return total, nil
+}
+```
+
+=== FILE: internal/service/cart.go ===
+```go
+package service
+
+import (
+	"context"
+
+	"cartweb/internal/api"
+)
+
+type ICart interface {
+	List(ctx context.Context, req *api.CartListReq) (res *api.CartListRes, err error)
+	Add(ctx context.Context, req *api.CartAddReq) (res *api.CartAddRes, err error)
+}
+
+var localCart ICart
+
+func RegisterCart(i ICart) { localCart = i }
+func Cart() ICart          { return localCart }
+```
+
+=== FILE: internal/logic/cart.go ===
+```go
+package logic
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"strings"
+
+	_ "github.com/gogf/gf/contrib/drivers/mysql/v2" // gf 驱动注册必须进自举包（main 的 _ import 不进测试二进制）
+	_ "github.com/go-sql-driver/mysql" // database/sql 驱动注册同理
+	"github.com/gogf/gf/v2/frame/g"
+	"github.com/gogf/gf/v2/net/ghttp"
+	"github.com/gogf/gf/v2/util/grand"
+
+	"cartweb/internal/api"
+	"cartweb/internal/dao"
+	"cartweb/internal/service"
+)
+
+// AddToCart 导出封装（测试与 HTTP 层共用）
+func AddToCart(anonID, skuID string, qty int) (int, error) {
+	return dao.InsertOrMerge(gctx(), anonID, skuID, qty)
+}
+
+// InitStorage 建库建表自举（幂等）：先无库名 DSN 建库（utf8mb4），再逐张建表（操典存储设计节 SQL）
+func InitStorage() error {
+	link, err := g.Cfg().Get(gctx(), "database.default.link")
+	if err != nil {
+		return err
+	}
+	dsn, dbname, err := parseLink(link.String())
+	if err != nil {
+		return err
+	}
+	db, err := sql.Open("mysql", dsn) // 无库名 DSN
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	if _, err := db.Exec("CREATE DATABASE IF NOT EXISTS `" + dbname + "` DEFAULT CHARACTER SET utf8mb4"); err != nil {
+		return err
+	}
+	for _, ddl := range cartDDL {
+		if _, err := g.DB().Exec(gctx(), ddl); err != nil {
+			return fmt.Errorf("建表失败: %w", err)
+		}
+	}
+	return nil
+}
+
+// parseLink 拆 config.yaml 的 link（mysql:user:pass@tcp(host:port)/db）→ 无库名 DSN + 库名
+func parseLink(link string) (dsn, dbname string, err error) {
+	parts := strings.SplitN(link, ":", 2)
+	if len(parts) != 2 || parts[0] != "mysql" {
+		return "", "", fmt.Errorf("不支持的 link 格式")
+	}
+	rest := parts[1]
+	i := strings.LastIndex(rest, "/")
+	if i < 0 {
+		return "", "", fmt.Errorf("link 缺少库名")
+	}
+	return rest[:i] + "/", rest[i+1:], nil // 无库名 DSN 必须以 / 结尾（go-sql-driver 硬要求）
+}
+
+type cCart struct{}
+
+func NewCart() *cCart { return &cCart{} }
+
+func (c *cCart) List(ctx context.Context, req *api.CartListReq) (res *api.CartListRes, err error) {
+	anon := anonFromCtx(ctx)
+	total, err := dao.SumByAnon(ctx, anon)
+	if err != nil {
+		return nil, err
+	}
+	return &api.CartListRes{Total: total}, nil
+}
+
+func (c *cCart) Add(ctx context.Context, req *api.CartAddReq) (res *api.CartAddRes, err error) {
+	anon := anonFromCtx(ctx)
+	qty, err := dao.InsertOrMerge(ctx, anon, req.SkuId, req.Quantity)
+	if err != nil {
+		return nil, err
+	}
+	return &api.CartAddRes{Quantity: qty}, nil
+}
+
+func anonFromCtx(ctx context.Context) string {
+	r := ghttp.RequestFromCtx(ctx)
+	if r == nil {
+		return "anon-test"
+	}
+	if v := r.Header.Get("X-Anon-Id"); v != "" {
+		return v
+	}
+	return grand.S(16)
+}
+
+func gctx() context.Context { return context.Background() }
+
+func init() {
+	service.RegisterCart(&cCart{})
+}
+```
+
+=== FILE: internal/logic/storage.go ===
+```go
+package logic
+
+var cartDDL = []string{
+	"CREATE TABLE IF NOT EXISTS cart_item (" +
+		" id INT AUTO_INCREMENT PRIMARY KEY COMMENT '主键'," +
+		" anon_id VARCHAR(64) NOT NULL COMMENT '匿名身份'," +
+		" sku_id VARCHAR(64) NOT NULL COMMENT '商品SKU'," +
+		" quantity INT NOT NULL DEFAULT 1 COMMENT '数量'," +
+		" selected TINYINT(1) NOT NULL DEFAULT 1 COMMENT '勾选'," +
+		" created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间'," +
+		" updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间'," +
+		" UNIQUE KEY uk_anon_sku (anon_id, sku_id)" +
+		") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='购物车行表'",
+}
+```
+
+=== FILE: internal/controller/cart.go ===
+```go
+package controller
+
+import (
+	"context"
+
+	"cartweb/internal/api"
+	"cartweb/internal/service"
+)
+
+type Cart struct{}
+
+func NewCart() *Cart { return &Cart{} }
+
+func (c *Cart) List(ctx context.Context, req *api.CartListReq) (res *api.CartListRes, err error) {
+	return service.Cart().List(ctx, req)
+}
+
+func (c *Cart) Add(ctx context.Context, req *api.CartAddReq) (res *api.CartAddRes, err error) {
+	return service.Cart().Add(ctx, req)
+}
+```
+
+=== FILE: web/package.json ===
+```json
+{
+  "name": "cart-web",
+  "private": true,
+  "scripts": { "build": "vite build" },
+  "dependencies": { "vue": "^3.4.0" },
+  "devDependencies": { "@vitejs/plugin-vue": "^5.0.0", "vite": "^5.2.0" }
+}
+```
+
+=== FILE: web/vite.config.js ===
+```js
+import { defineConfig } from 'vite'
+import vue from '@vitejs/plugin-vue'
+
+export default defineConfig({ plugins: [vue()], base: './', build: { outDir: 'dist' } })
+```
+
+=== FILE: web/index.html ===
+```html
+<!doctype html>
+<html><head><meta charset="utf-8"><title>购物车</title></head>
+<body><div id="app"></div><script type="module" src="/src/main.js"></script></body></html>
+```
+
+=== FILE: web/src/main.js ===
+```js
+import { createApp } from 'vue'
+import App from './App.vue'
+
+createApp(App).mount('#app')
+```
+
+=== FILE: web/src/App.vue ===
+```vue
+<template>
+  <div class="cart">
+    <h1>购物车</h1>
+    <p>总数量：{{ total }}</p>
+    <button @click="add">加购 SKU001</button>
+  </div>
+</template>
+
+<script setup>
+import { ref } from 'vue'
+
+const total = ref(0)
+const anon = localStorage.getItem('anonId') || crypto.randomUUID()
+localStorage.setItem('anonId', anon)
+const H = { 'X-Anon-Id': anon, 'Content-Type': 'application/json' }
+
+async function load() {
+  const r = await fetch('/cart', { headers: H })
+  const j = await r.json()
+  total.value = j.total
+}
+
+async function add() {
+  await fetch('/cart/items', { method: 'POST', headers: H, body: JSON.stringify({ sku_id: 'SKU001', quantity: 1 }) })
+  await load()
+}
+
+load()
+</script>
+```
+
+=== FILE: internal/logic/cart_test.go ===
+```go
+package logic
+
+import (
+	"fmt"
+	"testing"
+	"time"
+)
+
+// A2: 加购合并语义（唯一键冲突累加）；身份用纳秒唯一值，服务器常驻时也不受历史数据影响
+func TestAddAndMerge(t *testing.T) {
+	if err := InitStorage(); err != nil {
+		t.Fatalf("自举失败: %v", err)
+	}
+	anon := fmt.Sprintf("anon-%d", time.Now().UnixNano())
+	q1, err := AddToCart(anon, "SKU001", 2)
+	if err != nil {
+		t.Fatalf("首次加购: %v", err)
+	}
+	q2, err := AddToCart(anon, "SKU001", 3)
+	if err != nil {
+		t.Fatalf("重复加购: %v", err)
+	}
+	if q1 != 2 || q2 != 5 {
+		t.Fatalf("合并语义不符: q1=%d q2=%d", q1, q2)
+	}
+}
+```

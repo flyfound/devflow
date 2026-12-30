@@ -1,0 +1,11 @@
+devflow
+*.exe
+*.log
+messages.jsonl
+state.json
+materials/
+sessions/
+# secrets
+*.key
+.env
+release/ 
